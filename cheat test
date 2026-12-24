@@ -1,0 +1,632 @@
+--[[
+  Criminal Simulator (place 83048653078891) — local menu
+  Red UI | Bot ESP | Item ESP (Value tag) | Distance (studs)
+  Aimbot bots + FOV circle (Blue/Red/Green/White/Rainbow)
+  Teleports: Container, Police Station Desert, Police Station Midtown, Police Station
+
+  Executor: Synapse / Script-Ware / Wave / etc.
+  INSERT = toggle menu
+  // FILL: open the map once, stand at each TP spot, print(LocalPlayer.Character.HumanoidRootPart.Position)
+  // and paste the Vector3 values into TELEPORTS below. Offsets/names may shift after updates.
+]]
+
+local Players           = game:GetService("Players")
+local RunService        = game:GetService("RunService")
+local UserInputService  = game:GetService("UserInputService")
+local TweenService      = game:GetService("TweenService")
+local Workspace         = game:GetService("Workspace")
+local CoreGui           = game:GetService("CoreGui")
+
+local LP                = Players.LocalPlayer
+local Camera            = Workspace.CurrentCamera
+local Mouse             = LP:GetMouse()
+
+-- ─── CONFIG ──────────────────────────────────────────────────────────────────
+local Config = {
+    BotESP          = false,
+    ItemESP         = false,
+    ShowDistance    = true,
+    Aimbot          = false,
+    FOV             = 120,
+    FOVColor        = "Red",          -- Blue, Red, Green, White, Rainbow
+    AimbotSmooth    = 0.18,           -- 0 = snap, higher = smoother
+    AimbotTeamCheck = false,          -- keep false for bots
+    MaxESPDist      = 1200,
+}
+
+local Colors = {
+    Blue    = Color3.fromRGB(0, 150, 255),
+    Red     = Color3.fromRGB(255, 40, 40),
+    Green   = Color3.fromRGB(40, 255, 80),
+    White   = Color3.fromRGB(255, 255, 255),
+    Rainbow = nil,                    -- computed
+}
+
+-- // FILL these Vector3s after standing at each location
+local TELEPORTS = {
+    ["Container"]               = Vector3.new(0, 5, 0),          -- sell / stash container
+    ["Police Station Desert"]   = Vector3.new(0, 5, 0),
+    ["Police Station Midtown"]  = Vector3.new(0, 5, 0),
+    ["Police Station"]          = Vector3.new(0, 5, 0),          -- town / main
+}
+
+-- ─── UTILS ───────────────────────────────────────────────────────────────────
+local function getRainbow()
+    local t = tick() * 2
+    return Color3.fromHSV((t % 5) / 5, 1, 1)
+end
+
+local function currentFOVColor()
+    if Config.FOVColor == "Rainbow" then
+        return getRainbow()
+    end
+    return Colors[Config.FOVColor] or Colors.Red
+end
+
+local function worldToScreen(pos)
+    local v, onScreen = Camera:WorldToViewportPoint(pos)
+    return Vector2.new(v.X, v.Y), onScreen, v.Z
+end
+
+local function getHRP(char)
+    return char and (char:FindFirstChild("HumanoidRootPart") or char:FindFirstChild("Torso") or char:FindFirstChild("UpperTorso"))
+end
+
+local function isBot(model)
+    if not model or not model:IsA("Model") then return false end
+    if Players:GetPlayerFromCharacter(model) then return false end
+    local hum = model:FindFirstChildOfClass("Humanoid")
+    if not hum or hum.Health <= 0 then return false end
+    return getHRP(model) ~= nil
+end
+
+local function getItemValue(obj)
+    -- looks for IntValue / NumberValue / StringValue named Value / Cash / Price / Worth
+    local v = obj:FindFirstChild("Value") or obj:FindFirstChild("Cash") or obj:FindFirstChild("Price")
+             or obj:FindFirstChild("Worth") or obj:FindFirstChild("Money")
+    if v and (v:IsA("IntValue") or v:IsA("NumberValue")) then
+        return v.Value
+    end
+    if v and v:IsA("StringValue") then
+        local n = tonumber(v.Value:match("%d+"))
+        return n
+    end
+    -- attribute fallback
+    local a = obj:GetAttribute("Value") or obj:GetAttribute("Cash") or obj:GetAttribute("Price")
+    if typeof(a) == "number" then return a end
+    return nil
+end
+
+local function isLootItem(obj)
+    if not obj:IsA("BasePart") and not obj:IsA("Model") then return false end
+    local val = getItemValue(obj)
+    if val then return true, val end
+    -- loose name heuristics (game may tag differently)
+    local n = obj.Name:lower()
+    if n:find("loot") or n:find("bag") or n:find("cash") or n:find("gold") or n:find("safe")
+        or n:find("card") or n:find("package") or n:find("crate") then
+        return true, nil
+    end
+    return false, nil
+end
+
+-- ─── DRAWING (FOV circle) ────────────────────────────────────────────────────
+local FOVCircle = Drawing.new("Circle")
+FOVCircle.Thickness = 1.5
+FOVCircle.NumSides  = 64
+FOVCircle.Radius    = Config.FOV
+FOVCircle.Filled    = false
+FOVCircle.Visible   = false
+FOVCircle.ZIndex    = 10
+
+-- ─── ESP CACHE ───────────────────────────────────────────────────────────────
+local botBoxes   = {}   -- [model] = {box, name, dist}
+local itemLabels = {}   -- [obj]   = {label}
+
+local function clearDrawing(t)
+    for _, d in pairs(t) do
+        if typeof(d) == "table" then
+            for _, x in pairs(d) do if x and x.Remove then pcall(function() x:Remove() end) end end
+        elseif d and d.Remove then
+            pcall(function() d:Remove() end)
+        end
+    end
+    table.clear(t)
+end
+
+local function makeBotESP(model)
+    local box  = Drawing.new("Square")
+    box.Thickness = 1.5
+    box.Filled    = false
+    box.Color     = Color3.fromRGB(255, 50, 50)
+    box.Visible   = false
+
+    local name = Drawing.new("Text")
+    name.Size     = 14
+    name.Center   = true
+    name.Outline  = true
+    name.Color    = Color3.fromRGB(255, 80, 80)
+    name.Visible  = false
+
+    local dist = Drawing.new("Text")
+    dist.Size     = 12
+    dist.Center   = true
+    dist.Outline  = true
+    dist.Color    = Color3.fromRGB(220, 220, 220)
+    dist.Visible  = false
+
+    botBoxes[model] = {box = box, name = name, dist = dist}
+end
+
+local function makeItemESP(obj)
+    local lbl = Drawing.new("Text")
+    lbl.Size     = 13
+    lbl.Center   = true
+    lbl.Outline  = true
+    lbl.Color    = Color3.fromRGB(255, 200, 40)
+    lbl.Visible  = false
+    itemLabels[obj] = {label = lbl}
+end
+
+-- ─── AIMBOT ──────────────────────────────────────────────────────────────────
+local function getClosestBotInFOV()
+    local closest, closestDist = nil, Config.FOV
+    local screenCenter = Vector2.new(Camera.ViewportSize.X / 2, Camera.ViewportSize.Y / 2)
+
+    for _, model in ipairs(Workspace:GetDescendants()) do
+        if isBot(model) then
+            local hrp = getHRP(model)
+            if hrp then
+                local screen, onScreen = worldToScreen(hrp.Position)
+                if onScreen then
+                    local d = (screen - screenCenter).Magnitude
+                    if d < closestDist then
+                        closestDist = d
+                        closest = hrp
+                    end
+                end
+            end
+        end
+    end
+    return closest
+end
+
+local function aimAt(part)
+    if not part then return end
+    local target = part.Position
+    local camCF  = Camera.CFrame
+    local look   = CFrame.new(camCF.Position, target)
+    Camera.CFrame = camCF:Lerp(look, Config.AimbotSmooth)
+end
+
+-- ─── UI (cool red theme) ─────────────────────────────────────────────────────
+local function createUI()
+    local gui = Instance.new("ScreenGui")
+    gui.Name = "CS_RedMenu"
+    gui.ResetOnSpawn = false
+    gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+    pcall(function() gui.Parent = CoreGui end)
+    if not gui.Parent then gui.Parent = LP:WaitForChild("PlayerGui") end
+
+    local main = Instance.new("Frame")
+    main.Name = "Main"
+    main.Size = UDim2.new(0, 320, 0, 420)
+    main.Position = UDim2.new(0.5, -160, 0.5, -210)
+    main.BackgroundColor3 = Color3.fromRGB(18, 8, 10)
+    main.BorderSizePixel = 0
+    main.Active = true
+    main.Draggable = true
+    main.Parent = gui
+
+    local stroke = Instance.new("UIStroke")
+    stroke.Color = Color3.fromRGB(220, 30, 40)
+    stroke.Thickness = 2
+    stroke.Parent = main
+
+    local corner = Instance.new("UICorner")
+    corner.CornerRadius = UDim.new(0, 8)
+    corner.Parent = main
+
+    local title = Instance.new("TextLabel")
+    title.Size = UDim2.new(1, 0, 0, 36)
+    title.BackgroundColor3 = Color3.fromRGB(140, 15, 25)
+    title.BorderSizePixel = 0
+    title.Text = "  CRIMINAL SIM  ·  olliE"
+    title.TextColor3 = Color3.fromRGB(255, 230, 230)
+    title.Font = Enum.Font.GothamBold
+    title.TextSize = 15
+    title.TextXAlignment = Enum.TextXAlignment.Left
+    title.Parent = main
+
+    local titleCorner = Instance.new("UICorner")
+    titleCorner.CornerRadius = UDim.new(0, 8)
+    titleCorner.Parent = title
+
+    local close = Instance.new("TextButton")
+    close.Size = UDim2.new(0, 28, 0, 28)
+    close.Position = UDim2.new(1, -32, 0, 4)
+    close.BackgroundColor3 = Color3.fromRGB(90, 10, 15)
+    close.Text = "X"
+    close.TextColor3 = Color3.fromRGB(255, 180, 180)
+    close.Font = Enum.Font.GothamBold
+    close.TextSize = 14
+    close.Parent = title
+    local closeC = Instance.new("UICorner")
+    closeC.CornerRadius = UDim.new(0, 6)
+    closeC.Parent = close
+    close.MouseButton1Click:Connect(function()
+        main.Visible = not main.Visible
+    end)
+
+    local scroll = Instance.new("ScrollingFrame")
+    scroll.Size = UDim2.new(1, -16, 1, -48)
+    scroll.Position = UDim2.new(0, 8, 0, 42)
+    scroll.BackgroundTransparency = 1
+    scroll.BorderSizePixel = 0
+    scroll.ScrollBarThickness = 4
+    scroll.ScrollBarImageColor3 = Color3.fromRGB(200, 40, 50)
+    scroll.CanvasSize = UDim2.new(0, 0, 0, 520)
+    scroll.Parent = main
+
+    local layout = Instance.new("UIListLayout")
+    layout.Padding = UDim.new(0, 6)
+    layout.Parent = scroll
+
+    local function section(text)
+        local l = Instance.new("TextLabel")
+        l.Size = UDim2.new(1, 0, 0, 22)
+        l.BackgroundTransparency = 1
+        l.Text = text
+        l.TextColor3 = Color3.fromRGB(255, 90, 100)
+        l.Font = Enum.Font.GothamBold
+        l.TextSize = 13
+        l.TextXAlignment = Enum.TextXAlignment.Left
+        l.Parent = scroll
+        return l
+    end
+
+    local function toggle(name, key, default)
+        local row = Instance.new("Frame")
+        row.Size = UDim2.new(1, 0, 0, 28)
+        row.BackgroundColor3 = Color3.fromRGB(28, 12, 14)
+        row.BorderSizePixel = 0
+        row.Parent = scroll
+        local c = Instance.new("UICorner")
+        c.CornerRadius = UDim.new(0, 6)
+        c.Parent = row
+
+        local lbl = Instance.new("TextLabel")
+        lbl.Size = UDim2.new(1, -70, 1, 0)
+        lbl.Position = UDim2.new(0, 10, 0, 0)
+        lbl.BackgroundTransparency = 1
+        lbl.Text = name
+        lbl.TextColor3 = Color3.fromRGB(240, 220, 220)
+        lbl.Font = Enum.Font.Gotham
+        lbl.TextSize = 13
+        lbl.TextXAlignment = Enum.TextXAlignment.Left
+        lbl.Parent = row
+
+        local btn = Instance.new("TextButton")
+        btn.Size = UDim2.new(0, 52, 0, 22)
+        btn.Position = UDim2.new(1, -58, 0.5, -11)
+        btn.BackgroundColor3 = default and Color3.fromRGB(180, 30, 40) or Color3.fromRGB(50, 20, 25)
+        btn.Text = default and "ON" or "OFF"
+        btn.TextColor3 = Color3.fromRGB(255, 240, 240)
+        btn.Font = Enum.Font.GothamBold
+        btn.TextSize = 12
+        btn.Parent = row
+        local bc = Instance.new("UICorner")
+        bc.CornerRadius = UDim.new(0, 5)
+        bc.Parent = btn
+
+        btn.MouseButton1Click:Connect(function()
+            Config[key] = not Config[key]
+            btn.Text = Config[key] and "ON" or "OFF"
+            btn.BackgroundColor3 = Config[key] and Color3.fromRGB(180, 30, 40) or Color3.fromRGB(50, 20, 25)
+            if key == "Aimbot" then
+                FOVCircle.Visible = Config.Aimbot
+            end
+        end)
+        return btn
+    end
+
+    local function slider(name, key, min, max, default)
+        local row = Instance.new("Frame")
+        row.Size = UDim2.new(1, 0, 0, 48)
+        row.BackgroundColor3 = Color3.fromRGB(28, 12, 14)
+        row.BorderSizePixel = 0
+        row.Parent = scroll
+        local c = Instance.new("UICorner")
+        c.CornerRadius = UDim.new(0, 6)
+        c.Parent = row
+
+        local lbl = Instance.new("TextLabel")
+        lbl.Size = UDim2.new(1, -10, 0, 20)
+        lbl.Position = UDim2.new(0, 10, 0, 4)
+        lbl.BackgroundTransparency = 1
+        lbl.Text = name .. ": " .. tostring(default)
+        lbl.TextColor3 = Color3.fromRGB(240, 220, 220)
+        lbl.Font = Enum.Font.Gotham
+        lbl.TextSize = 12
+        lbl.TextXAlignment = Enum.TextXAlignment.Left
+        lbl.Parent = row
+
+        local bar = Instance.new("Frame")
+        bar.Size = UDim2.new(1, -20, 0, 8)
+        bar.Position = UDim2.new(0, 10, 0, 30)
+        bar.BackgroundColor3 = Color3.fromRGB(50, 20, 25)
+        bar.BorderSizePixel = 0
+        bar.Parent = row
+        local bc = Instance.new("UICorner")
+        bc.CornerRadius = UDim.new(0, 4)
+        bc.Parent = bar
+
+        local fill = Instance.new("Frame")
+        fill.Size = UDim2.new((default - min) / (max - min), 0, 1, 0)
+        fill.BackgroundColor3 = Color3.fromRGB(200, 40, 50)
+        fill.BorderSizePixel = 0
+        fill.Parent = bar
+        local fc = Instance.new("UICorner")
+        fc.CornerRadius = UDim.new(0, 4)
+        fc.Parent = fill
+
+        local dragging = false
+        bar.InputBegan:Connect(function(i)
+            if i.UserInputType == Enum.UserInputType.MouseButton1 then dragging = true end
+        end)
+        bar.InputEnded:Connect(function(i)
+            if i.UserInputType == Enum.UserInputType.MouseButton1 then dragging = false end
+        end)
+        UserInputService.InputChanged:Connect(function(i)
+            if dragging and i.UserInputType == Enum.UserInputType.MouseMovement then
+                local rel = math.clamp((i.Position.X - bar.AbsolutePosition.X) / bar.AbsoluteSize.X, 0, 1)
+                local val = math.floor(min + rel * (max - min) + 0.5)
+                Config[key] = val
+                fill.Size = UDim2.new(rel, 0, 1, 0)
+                lbl.Text = name .. ": " .. tostring(val)
+                if key == "FOV" then FOVCircle.Radius = val end
+            end
+        end)
+    end
+
+    local function colorPicker(name)
+        local row = Instance.new("Frame")
+        row.Size = UDim2.new(1, 0, 0, 32)
+        row.BackgroundColor3 = Color3.fromRGB(28, 12, 14)
+        row.BorderSizePixel = 0
+        row.Parent = scroll
+        local c = Instance.new("UICorner")
+        c.CornerRadius = UDim.new(0, 6)
+        c.Parent = row
+
+        local lbl = Instance.new("TextLabel")
+        lbl.Size = UDim2.new(0.4, 0, 1, 0)
+        lbl.Position = UDim2.new(0, 10, 0, 0)
+        lbl.BackgroundTransparency = 1
+        lbl.Text = name
+        lbl.TextColor3 = Color3.fromRGB(240, 220, 220)
+        lbl.Font = Enum.Font.Gotham
+        lbl.TextSize = 12
+        lbl.TextXAlignment = Enum.TextXAlignment.Left
+        lbl.Parent = row
+
+        local opts = {"Blue", "Red", "Green", "White", "Rainbow"}
+        for i, col in ipairs(opts) do
+            local b = Instance.new("TextButton")
+            b.Size = UDim2.new(0, 42, 0, 22)
+            b.Position = UDim2.new(0, 90 + (i - 1) * 44, 0.5, -11)
+            b.BackgroundColor3 = Colors[col] or Color3.fromRGB(255, 100, 180)
+            b.Text = col:sub(1, 1)
+            b.TextColor3 = Color3.fromRGB(20, 10, 10)
+            b.Font = Enum.Font.GothamBold
+            b.TextSize = 11
+            b.Parent = row
+            local bc = Instance.new("UICorner")
+            bc.CornerRadius = UDim.new(0, 4)
+            bc.Parent = b
+            b.MouseButton1Click:Connect(function()
+                Config.FOVColor = col
+            end)
+        end
+    end
+
+    local function tpButton(name, key)
+        local b = Instance.new("TextButton")
+        b.Size = UDim2.new(1, 0, 0, 28)
+        b.BackgroundColor3 = Color3.fromRGB(90, 15, 25)
+        b.Text = name
+        b.TextColor3 = Color3.fromRGB(255, 220, 220)
+        b.Font = Enum.Font.Gotham
+        b.TextSize = 13
+        b.Parent = scroll
+        local c = Instance.new("UICorner")
+        c.CornerRadius = UDim.new(0, 6)
+        c.Parent = b
+        b.MouseButton1Click:Connect(function()
+            local pos = TELEPORTS[key]
+            local char = LP.Character
+            local hrp = getHRP(char)
+            if hrp and pos then
+                hrp.CFrame = CFrame.new(pos + Vector3.new(0, 3, 0))
+            end
+        end)
+    end
+
+    -- build sections
+    section("VISUALS")
+    toggle("Bot ESP", "BotESP", false)
+    toggle("Item ESP (Value)", "ItemESP", false)
+    toggle("Distance Tags", "ShowDistance", true)
+
+    section("AIMBOT")
+    toggle("Aimbot (Bots)", "Aimbot", false)
+    slider("FOV Radius", "FOV", 40, 400, Config.FOV)
+    colorPicker("FOV Color")
+
+    section("TELEPORTS")
+    tpButton("Container", "Container")
+    tpButton("Police Station Desert", "Police Station Desert")
+    tpButton("Police Station Midtown", "Police Station Midtown")
+    tpButton("Police Station", "Police Station")
+
+    section("NOTE")
+    local note = Instance.new("TextLabel")
+    note.Size = UDim2.new(1, 0, 0, 48)
+    note.BackgroundTransparency = 1
+    note.Text = "FILL Vector3s in TELEPORTS table\n(stand at spot → print HRP.Position)"
+    note.TextColor3 = Color3.fromRGB(180, 120, 130)
+    note.Font = Enum.Font.Gotham
+    note.TextSize = 11
+    note.TextWrapped = true
+    note.TextXAlignment = Enum.TextXAlignment.Left
+    note.Parent = scroll
+
+    UserInputService.InputBegan:Connect(function(input, gpe)
+        if gpe then return end
+        if input.KeyCode == Enum.KeyCode.Insert then
+            main.Visible = not main.Visible
+        end
+    end)
+
+    return gui, main
+end
+
+local gui, mainFrame = createUI()
+
+-- ─── MAIN LOOP ───────────────────────────────────────────────────────────────
+local lastScan = 0
+RunService.RenderStepped:Connect(function()
+    local now = tick()
+    local center = Vector2.new(Camera.ViewportSize.X / 2, Camera.ViewportSize.Y / 2)
+    local myHRP = getHRP(LP.Character)
+
+    -- FOV circle
+    if Config.Aimbot then
+        FOVCircle.Position = center
+        FOVCircle.Radius   = Config.FOV
+        FOVCircle.Color    = currentFOVColor()
+        FOVCircle.Visible  = true
+    else
+        FOVCircle.Visible = false
+    end
+
+    -- Aimbot
+    if Config.Aimbot and UserInputService:IsMouseButtonPressed(Enum.UserInputType.MouseButton2) then
+        local target = getClosestBotInFOV()
+        if target then aimAt(target) end
+    end
+
+    -- refresh ESP objects every ~0.6s
+    if now - lastScan > 0.6 then
+        lastScan = now
+
+        -- bots
+        if Config.BotESP then
+            local seen = {}
+            for _, m in ipairs(Workspace:GetDescendants()) do
+                if isBot(m) then
+                    seen[m] = true
+                    if not botBoxes[m] then makeBotESP(m) end
+                end
+            end
+            for m, drawings in pairs(botBoxes) do
+                if not seen[m] or not m.Parent then
+                    for _, d in pairs(drawings) do pcall(function() d:Remove() end) end
+                    botBoxes[m] = nil
+                end
+            end
+        else
+            clearDrawing(botBoxes)
+        end
+
+        -- items
+        if Config.ItemESP then
+            local seen = {}
+            for _, obj in ipairs(Workspace:GetDescendants()) do
+                local ok, val = isLootItem(obj)
+                if ok then
+                    seen[obj] = true
+                    if not itemLabels[obj] then makeItemESP(obj) end
+                    itemLabels[obj]._val = val
+                end
+            end
+            for obj, drawings in pairs(itemLabels) do
+                if not seen[obj] or not obj.Parent then
+                    pcall(function() drawings.label:Remove() end)
+                    itemLabels[obj] = nil
+                end
+            end
+        else
+            clearDrawing(itemLabels)
+        end
+    end
+
+    -- update bot drawings
+    if Config.BotESP and myHRP then
+        for model, d in pairs(botBoxes) do
+            local hrp = getHRP(model)
+            local hum = model:FindFirstChildOfClass("Humanoid")
+            if hrp and hum and hum.Health > 0 then
+                local head = model:FindFirstChild("Head") or hrp
+                local top, on1 = worldToScreen((head.CFrame * CFrame.new(0, 1.2, 0)).Position)
+                local bot, on2 = worldToScreen((hrp.CFrame * CFrame.new(0, -3, 0)).Position)
+                if on1 or on2 then
+                    local h = math.abs(top.Y - bot.Y)
+                    local w = h * 0.55
+                    d.box.Size     = Vector2.new(w, h)
+                    d.box.Position = Vector2.new(top.X - w / 2, top.Y)
+                    d.box.Visible  = true
+                    d.name.Text    = model.Name
+                    d.name.Position = Vector2.new(top.X, top.Y - 16)
+                    d.name.Visible = true
+                    if Config.ShowDistance then
+                        local dist = (myHRP.Position - hrp.Position).Magnitude
+                        d.dist.Text = string.format("[%d studs]", math.floor(dist))
+                        d.dist.Position = Vector2.new(top.X, bot.Y + 2)
+                        d.dist.Visible = true
+                    else
+                        d.dist.Visible = false
+                    end
+                else
+                    d.box.Visible = false
+                    d.name.Visible = false
+                    d.dist.Visible = false
+                end
+            else
+                d.box.Visible = false
+                d.name.Visible = false
+                d.dist.Visible = false
+            end
+        end
+    end
+
+    -- update item drawings
+    if Config.ItemESP and myHRP then
+        for obj, d in pairs(itemLabels) do
+            local part = obj:IsA("BasePart") and obj or obj:FindFirstChildWhichIsA("BasePart", true)
+            if part then
+                local pos, onScreen = worldToScreen(part.Position)
+                if onScreen then
+                    local val = d._val
+                    local dist = (myHRP.Position - part.Position).Magnitude
+                    if dist <= Config.MaxESPDist then
+                        local txt = obj.Name
+                        if val then txt = txt .. "  $" .. tostring(val) end
+                        if Config.ShowDistance then
+                            txt = txt .. string.format("  [%d]", math.floor(dist))
+                        end
+                        d.label.Text = txt
+                        d.label.Position = pos
+                        d.label.Visible = true
+                    else
+                        d.label.Visible = false
+                    end
+                else
+                    d.label.Visible = false
+                end
+            end
+        end
+    end
+end)
+
+print("[olliE] Criminal Simulator menu loaded — INSERT to toggle")
